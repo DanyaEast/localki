@@ -256,8 +256,34 @@ enum Scanner {
 
     // MARK: действия
 
+    /// Задача launchd, которая держит сервер: сам процесс или обёртка-шелл над ним (`start.sh`).
+    /// Такой сервер сигналом не погасить: с KeepAlive launchd поднимает его снова через несколько секунд.
+    /// Программы (`application.*`), задачи Apple, D.A.V.E. и сами Локалки не трогаем: это не сервер.
+    static func launchdJob(for s: LocalServer) -> String? {
+        let skip = ["application.", "com.apple.", "space.dave.", "com.danyaeast.localki"]
+        var jobs: [Int32: String] = [:]
+        for line in Shell.run("/bin/launchctl", ["list"]).split(separator: "\n").dropFirst() {
+            let cols = line.split(separator: "\t", omittingEmptySubsequences: false)
+            guard cols.count >= 3, let pid = Int32(cols[0]) else { continue }
+            let label = String(cols[2])
+            if !skip.contains(where: { label.hasPrefix($0) }) { jobs[pid] = label }
+        }
+        if let job = jobs[s.pid] { return job }
+        guard s.ppid > 1, let job = jobs[s.ppid] else { return nil }
+        let parent = Shell.run("/bin/ps", ["-o", "comm=", "-p", String(s.ppid)]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return ["zsh", "bash", "sh", "dash"].contains((parent as NSString).lastPathComponent) ? job : nil
+    }
+
     /// Останавливает сервер: SIGTERM, через 2 с SIGKILL. Сироту-обёртку `npm exec` гасит вместе с ним.
+    /// Сервер из автозапуска снимает через `launchctl bootout`: он гаснет и не поднимается до следующего входа
+    /// в систему, а задача без plist (`launchctl submit`) снимается совсем.
     static func stop(_ s: LocalServer) {
+        if let job = launchdJob(for: s) {
+            Shell.run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(job)"])
+            removeLabels(ports: s.ports)
+            if kill(s.pid, 0) == 0 { Shell.run("/bin/launchctl", ["remove", job]); kill(s.pid, SIGKILL) }
+            return
+        }
         let parent = Shell.run("/bin/ps", ["-o", "ppid=,command=", "-p", String(s.ppid)]).trimmingCharacters(in: .whitespacesAndNewlines)
         let parentIsWrapper = parent.contains("npm exec") || parent.contains("npx ")
         kill(s.pid, SIGTERM)
